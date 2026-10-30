@@ -1,1 +1,1 @@
-# GNOME Wayland Idle Watcher v0.1.0
+# GNOME Wayland Idle Watcher v1.0.0
