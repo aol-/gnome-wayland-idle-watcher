@@ -1,0 +1,12 @@
+[Unit]
+Description=GNOME Wayland Display Idle & Media Inhibitor Watcher
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/gnome-idle-watcher.sh --idle-minutes 15
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
