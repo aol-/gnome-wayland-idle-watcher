@@ -16,10 +16,17 @@ while [[ $# -gt 0 ]]; do
             cat <<EOF
 Usage: $(basename "$0") [--idle-minutes 15] [--inhibit-procs "plex|mpv|vlc"]
 
-Forces GNOME Wayland monitor DPMS sleep via org.gnome.Mutter.DisplayConfig
-after idle timeout while inhibiting blanking whenever matching media processes run.
-Also detects external PowerSaveMode sleep (e.g., Quick Settings Display Sleep)
-and wakes displays immediately on any keypress or mouse movement.
+Event-driven GNOME Wayland deep DPMS sleep & physical-wake guardian.
+- Puts monitors into deep hardware DPMS sleep (PowerSaveMode=3 / Off) after
+  physical mouse/keyboard inactivity (while respecting --inhibit-procs for
+  automatic idle blanking).
+- Upgrades external display sleep (such as Quick Settings "Sleep Displays")
+  to deep sleep (PowerSaveMode=3) and locks monitors asleep against spurious
+  non-physical wakes (wireless mouse sleep disconnects, DisplayPort HPD/ALSA
+  jack events, virtual uinput/ydotool devices, UPower updates, and 1-5 count
+  optical sensor jitter).
+- Wakes displays immediately (<10ms) ONLY on genuine physical mouse or
+  physical keyboard hardware input via /dev/input/event*.
 EOF
             exit 0
             ;;
@@ -30,81 +37,597 @@ EOF
     esac
 done
 
-BLANK_MS=$(( IDLE_MINUTES * 60 * 1000 ))
-IS_BLANKED=0
-LAST_IDLE=0
+export GIW_IDLE_MINUTES="$IDLE_MINUTES"
+export GIW_INHIBIT_PROCS="$INHIBIT_PROCS"
+export GIW_ACTIVE_POLL="$ACTIVE_POLL"
 
-get_display_power() {
-    busctl --user get-property org.gnome.Mutter.DisplayConfig /org/gnome/Mutter/DisplayConfig org.gnome.Mutter.DisplayConfig PowerSaveMode 2>/dev/null | awk '{print $2}' || true
+exec /usr/bin/python3 - <<'PY'
+import errno
+import glob
+import os
+import re
+import signal
+import struct
+import subprocess
+import sys
+
+import gi
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+from gi.repository import Gio, GLib
+try:
+    gi.require_version("GLibUnix", "2.0")
+    from gi.repository import GLibUnix
+    unix_fd_add_full = GLibUnix.fd_add_full
+    unix_signal_add = GLibUnix.signal_add
+except (ValueError, ImportError):
+    unix_fd_add_full = GLib.unix_fd_add_full
+    unix_signal_add = GLib.unix_signal_add
+
+IDLE_MINUTES = float(os.environ.get("GIW_IDLE_MINUTES", "15"))
+INHIBIT_PROCS = os.environ.get("GIW_INHIBIT_PROCS", "plex|mpv|vlc")
+ACTIVE_POLL_SEC = max(1.0, float(os.environ.get("GIW_ACTIVE_POLL", "2")))
+
+BLANK_US = int(IDLE_MINUTES * 60 * 1_000_000)
+DEEP_SLEEP_MODE = 3
+
+WAKE_ARM_DELAY_MS = 350
+SPURIOUS_WAKE_RECHECK_MS = 120
+SLEEP_ENFORCE_VERIFY_MS = 420
+WAKE_VERIFY_DELAY_MS = 280
+PHYSICAL_WAKE_GRACE_US = 2_500_000
+
+# Cumulative raw mouse counts within MOTION_WINDOW_US required to wake
+# (filters 1-5 count high-DPI optical sensor micro-jitter from desk vibration).
+MOTION_WAKE_COUNTS = 20
+MOTION_WINDOW_US = 1_500_000
+
+EVENT_STRUCT = struct.Struct("@llHHi")
+EV_KEY = 0x01
+EV_REL = 0x02
+
+REL_X = 0x00
+REL_Y = 0x01
+REL_HWHEEL = 0x06
+REL_WHEEL = 0x08
+REL_WHEEL_HI_RES = 0x0B
+REL_HWHEEL_HI_RES = 0x0C
+SCROLL_CODES = {REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES}
+
+BTN_TOUCH = 0x14A
+
+PHYSICAL_BUS_TYPES = {
+    0x0003,  # BUS_USB (wired USB & 2.4GHz wireless USB receivers)
+    0x0005,  # BUS_BLUETOOTH
+    0x0011,  # BUS_I8042 (PS/2)
+    0x0018,  # BUS_I2C
+    0x001C,  # BUS_SPI
 }
 
-get_idle_ms() {
-    busctl --user call org.gnome.Mutter.IdleMonitor /org/gnome/Mutter/IdleMonitor/Core org.gnome.Mutter.IdleMonitor GetIdletime 2>/dev/null | awk '{print $2}' || true
-}
+IGNORED_NAME_RE = re.compile(
+    r"(power button|sleep button|lid switch|video bus|pc speaker|"
+    r"\bhda\b|hd-audio|hdmi/dp|system control$|consumer control$|"
+    r"ydotool|virtual|xtest)",
+    re.IGNORECASE,
+)
 
-set_display_power() {
-    local mode="$1" # 1 = standby/sleep, 0 = on
-    local attempt current
-    for attempt in 1 2 3; do
-        busctl --user set-property org.gnome.Mutter.DisplayConfig /org/gnome/Mutter/DisplayConfig org.gnome.Mutter.DisplayConfig PowerSaveMode i "$mode" 2>/dev/null || \
-        busctl --user call org.gnome.Mutter.DisplayConfig /org/gnome/Mutter/DisplayConfig org.gnome.Mutter.DisplayConfig SetPowerSaveMode i "$mode" 2>/dev/null || true
+DISPLAY_BUS = "org.gnome.Mutter.DisplayConfig"
+DISPLAY_PATH = "/org/gnome/Mutter/DisplayConfig"
+PROPS_IFACE = "org.freedesktop.DBus.Properties"
 
-        if [[ "$mode" == "0" ]]; then
-            current=$(get_display_power)
-            if [[ -z "${current:-}" || "$current" == "0" ]]; then
-                return 0
-            fi
-            sleep 0.25
-        else
-            return 0
-        fi
-    done
-}
 
-while true; do
-    POWER=$(get_display_power)
-    IDLE=$(get_idle_ms)
+def log(msg: str) -> None:
+    print(msg, flush=True)
 
-    # Always wake already-sleeping displays on user activity BEFORE media-inhibit checks,
-    # so externally blanked displays (e.g. Display Sleep button) never stay stuck dark.
-    if [[ -n "${POWER:-}" && "$POWER" =~ ^[0-9]+$ && "$POWER" != "0" ]]; then
-        if [[ -n "${IDLE:-}" && "$IDLE" =~ ^[0-9]+$ ]]; then
-            if (( IS_BLANKED == 0 )); then
-                IS_BLANKED=1
-                LAST_IDLE="$IDLE"
-                echo "[display-wake] Detected displays asleep (PowerSaveMode=$POWER, idle=${IDLE}ms); armed fast wake watch."
-            elif (( IDLE < LAST_IDLE )); then
-                echo "[display-wake] User activity detected (idle=${IDLE}ms < ${LAST_IDLE}ms); waking displays."
-                set_display_power 0
-                IS_BLANKED=0
-                LAST_IDLE=0
-            else
-                LAST_IDLE="$IDLE"
-            fi
-        fi
-        sleep "$BLANK_POLL"
-        continue
-    fi
 
-    if (( IS_BLANKED == 1 )); then
-        IS_BLANKED=0
-        LAST_IDLE=0
-    fi
+def get_wake_stamp_path() -> str:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return os.path.join(runtime_dir, "yuup-display-physical-wake")
 
-    if [[ -n "$INHIBIT_PROCS" ]] && pgrep -fi "$INHIBIT_PROCS" >/dev/null 2>&1; then
-        sleep "$ACTIVE_POLL"
-        continue
-    fi
 
-    if [[ -n "${IDLE:-}" && "$IDLE" =~ ^[0-9]+$ ]]; then
-        if (( IDLE >= BLANK_MS )); then
-            set_display_power 1
-            IS_BLANKED=1
-            LAST_IDLE="$IDLE"
-            sleep "$BLANK_POLL"
-            continue
-        fi
-    fi
+def write_wake_stamp() -> None:
+    try:
+        now_us = GLib.get_monotonic_time()
+        path = get_wake_stamp_path()
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(f"{now_us}\n")
+        os.replace(tmp, path)
+    except OSError as exc:
+        log(f"[display-wake] Warning: failed to write wake stamp: {exc}")
 
-    sleep "$ACTIVE_POLL"
-done
+
+def has_recent_external_physical_wake(since_us: int) -> bool:
+    try:
+        with open(get_wake_stamp_path(), "r", encoding="utf-8") as f:
+            stamp_us = int(f.read().strip())
+    except (OSError, ValueError):
+        return False
+    now_us = GLib.get_monotonic_time()
+    return stamp_us >= since_us and (now_us - stamp_us) <= PHYSICAL_WAKE_GRACE_US
+
+
+def read_sysfs(path: str) -> str:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def parse_bitmask(raw: str) -> int:
+    val = 0
+    for word in raw.split():
+        val = (val << 64) | int(word, 16)
+    return val
+
+
+def classify_physical_input(event_name: str) -> tuple[bool, str]:
+    sys_class = f"/sys/class/input/{event_name}"
+    try:
+        real = os.path.realpath(sys_class)
+    except OSError:
+        return False, ""
+
+    if "/devices/virtual/" in real:
+        return False, ""
+
+    dev_dir = os.path.join(sys_class, "device")
+    name = read_sysfs(os.path.join(dev_dir, "name"))
+    if not name or IGNORED_NAME_RE.search(name):
+        return False, ""
+
+    phys = read_sysfs(os.path.join(dev_dir, "phys"))
+    if not phys or phys.upper() == "ALSA":
+        return False, ""
+
+    bus_hex = read_sysfs(os.path.join(dev_dir, "id/bustype"))
+    try:
+        bus_id = int(bus_hex, 16)
+    except ValueError:
+        return False, ""
+
+    if bus_id not in PHYSICAL_BUS_TYPES:
+        return False, ""
+
+    try:
+        ev_mask = parse_bitmask(read_sysfs(os.path.join(dev_dir, "capabilities/ev")))
+        rel_mask = parse_bitmask(read_sysfs(os.path.join(dev_dir, "capabilities/rel")))
+        key_mask = parse_bitmask(read_sysfs(os.path.join(dev_dir, "capabilities/key")))
+    except ValueError:
+        return False, ""
+
+    is_pointer = bool((ev_mask & (1 << EV_REL)) and ((rel_mask & 0x3) == 0x3))
+    is_touchpad = bool((ev_mask & (1 << EV_KEY)) and (key_mask & (1 << BTN_TOUCH)))
+    qwerty_bits = ((1 << 42) - 1) << 16  # KEY_Q .. KEY_SPACE/KEY_CAPSLOCK range
+    is_keyboard = bool((ev_mask & (1 << EV_KEY)) and (key_mask & qwerty_bits))
+
+    if not (is_pointer or is_touchpad or is_keyboard):
+        return False, ""
+
+    dev_path = f"/dev/input/{event_name}"
+    if not os.access(dev_path, os.R_OK):
+        return False, ""
+
+    return True, name
+
+
+class DeepSleepGuardian:
+    def __init__(self) -> None:
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.loop = GLib.MainLoop()
+
+        self.deep_sleep_locked = False
+        self.wake_armed = False
+        self.sleep_started_us = 0
+        self.last_physical_input_us = GLib.get_monotonic_time()
+
+        self.motion_accum = 0
+        self.last_motion_us = 0
+
+        self.arm_timer_id = 0
+        self.recheck_timer_id = 0
+        self.enforce_timer_id = 0
+        self.wake_verify_timer_id = 0
+
+        # event_name -> (fd, source_id, human_name)
+        self.watched_devices: dict[str, tuple[int, int, str]] = {}
+        self.dir_monitor = None
+
+    def get_power_save_mode(self) -> int | None:
+        try:
+            res = self.bus.call_sync(
+                DISPLAY_BUS,
+                DISPLAY_PATH,
+                PROPS_IFACE,
+                "Get",
+                GLib.Variant("(ss)", (DISPLAY_BUS, "PowerSaveMode")),
+                GLib.VariantType.new("(v)"),
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            )
+            return int(res.unpack()[0])
+        except Exception:
+            return None
+
+    def set_power_save_mode(self, mode: int) -> bool:
+        try:
+            self.bus.call_sync(
+                DISPLAY_BUS,
+                DISPLAY_PATH,
+                PROPS_IFACE,
+                "Set",
+                GLib.Variant("(ssv)", (DISPLAY_BUS, "PowerSaveMode", GLib.Variant("i", mode))),
+                None,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            )
+            return True
+        except Exception as exc:
+            log(f"[display-sleep] Warning: failed to set PowerSaveMode={mode}: {exc}")
+            return False
+
+    def deactivate_screensaver_async(self) -> None:
+        try:
+            self.bus.call(
+                "org.gnome.ScreenSaver",
+                "/org/gnome/ScreenSaver",
+                "org.gnome.ScreenSaver",
+                "SetActive",
+                GLib.Variant("(b)", (False,)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+                None,
+            )
+        except Exception:
+            pass
+
+    def _clear_timer(self, attr: str) -> None:
+        tid = getattr(self, attr, 0)
+        if tid:
+            GLib.Source.remove(tid)
+            setattr(self, attr, 0)
+
+    def _clear_all_timers(self) -> None:
+        for attr in (
+            "arm_timer_id",
+            "recheck_timer_id",
+            "enforce_timer_id",
+            "wake_verify_timer_id",
+        ):
+            self._clear_timer(attr)
+
+    def sync_input_devices(self) -> None:
+        for sys_ev in sorted(glob.glob("/sys/class/input/event*")):
+            ev_name = os.path.basename(sys_ev)
+            if ev_name in self.watched_devices:
+                continue
+            ok, dev_label = classify_physical_input(ev_name)
+            if not ok:
+                continue
+            dev_path = f"/dev/input/{ev_name}"
+            try:
+                fd = os.open(dev_path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            except OSError:
+                continue
+            cond = GLib.IOCondition.IN | GLib.IOCondition.ERR | GLib.IOCondition.HUP
+            src_id = unix_fd_add_full(
+                GLib.PRIORITY_HIGH,
+                fd,
+                cond,
+                self._on_input_fd,
+                ev_name,
+            )
+            self.watched_devices[ev_name] = (fd, src_id, dev_label)
+
+    def drain_input_devices(self) -> None:
+        for ev_name, (fd, _src_id, _label) in list(self.watched_devices.items()):
+            try:
+                while os.read(fd, 4080):
+                    pass
+            except BlockingIOError:
+                pass
+            except OSError:
+                self._close_device(ev_name)
+
+    def _close_device(self, ev_name: str) -> None:
+        entry = self.watched_devices.pop(ev_name, None)
+        if not entry:
+            return
+        fd, src_id, _label = entry
+        if src_id:
+            GLib.Source.remove(src_id)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    def _on_dev_dir_changed(self, _monitor, file_obj, _other, event_type) -> None:
+        if event_type in (
+            Gio.FileMonitorEvent.CREATED,
+            Gio.FileMonitorEvent.CHANGES_DONE_HINT,
+            Gio.FileMonitorEvent.ATTRIBUTE_CHANGED,
+        ):
+            base = file_obj.get_basename() if file_obj else ""
+            if base.startswith("event"):
+                self.sync_input_devices()
+                GLib.timeout_add(150, self._deferred_sync_devices)
+
+    def _deferred_sync_devices(self) -> bool:
+        self.sync_input_devices()
+        return GLib.SOURCE_REMOVE
+
+    def _on_input_fd(self, fd: int, condition: GLib.IOCondition, ev_name: str) -> bool:
+        if condition & (GLib.IOCondition.ERR | GLib.IOCondition.HUP):
+            # Device disconnected (e.g. wireless mouse entering power-save):
+            # close cleanly WITHOUT waking displays.
+            self._close_device(ev_name)
+            return GLib.SOURCE_REMOVE
+
+        try:
+            data = os.read(fd, 4080)
+        except BlockingIOError:
+            return GLib.SOURCE_CONTINUE
+        except OSError as exc:
+            if exc.errno in (errno.ENODEV, errno.EIO, errno.EBADF):
+                self._close_device(ev_name)
+                return GLib.SOURCE_REMOVE
+            return GLib.SOURCE_CONTINUE
+
+        if not data:
+            self._close_device(ev_name)
+            return GLib.SOURCE_REMOVE
+
+        entry = self.watched_devices.get(ev_name)
+        dev_label = entry[2] if entry else ev_name
+        now_us = GLib.get_monotonic_time()
+        size = EVENT_STRUCT.size
+        usable = (len(data) // size) * size
+
+        for offset in range(0, usable, size):
+            _sec, _usec, ev_type, code, value = EVENT_STRUCT.unpack_from(data, offset)
+            if ev_type == EV_KEY and value == 1:
+                if (1 <= code <= 248) or (0x110 <= code <= 0x117) or code == BTN_TOUCH:
+                    self.last_physical_input_us = now_us
+                    if self.deep_sleep_locked and self.wake_armed:
+                        self.wake_displays(f"physical key/button press on {dev_label}")
+                        return GLib.SOURCE_CONTINUE
+            elif ev_type == EV_REL and value != 0:
+                if code in SCROLL_CODES:
+                    self.last_physical_input_us = now_us
+                    if self.deep_sleep_locked and self.wake_armed:
+                        self.wake_displays(f"physical scroll on {dev_label}")
+                        return GLib.SOURCE_CONTINUE
+                elif code in (REL_X, REL_Y):
+                    if (now_us - self.last_motion_us) > MOTION_WINDOW_US:
+                        self.motion_accum = 0
+                    self.last_motion_us = now_us
+                    self.motion_accum += abs(value)
+                    if self.motion_accum >= MOTION_WAKE_COUNTS:
+                        self.last_physical_input_us = now_us
+                        if self.deep_sleep_locked and self.wake_armed:
+                            self.wake_displays(
+                                f"physical mouse movement ({self.motion_accum} counts) on {dev_label}"
+                            )
+                            return GLib.SOURCE_CONTINUE
+
+        return GLib.SOURCE_CONTINUE
+
+    def enter_deep_sleep_lock(self, current_mode: int, immediate_arm: bool = False) -> None:
+        self._clear_all_timers()
+        self.sync_input_devices()
+        self.drain_input_devices()
+
+        self.deep_sleep_locked = True
+        self.sleep_started_us = GLib.get_monotonic_time()
+        self.motion_accum = 0
+        self.last_motion_us = 0
+
+        if current_mode != DEEP_SLEEP_MODE:
+            self.set_power_save_mode(DEEP_SLEEP_MODE)
+
+        if immediate_arm:
+            self.wake_armed = True
+            log(
+                f"[display-sleep] Attached to active deep sleep (PowerSaveMode={DEEP_SLEEP_MODE}); "
+                f"watching {len(self.watched_devices)} physical mouse/keyboard device(s)."
+            )
+            return
+
+        self.wake_armed = False
+        self.arm_timer_id = GLib.timeout_add(WAKE_ARM_DELAY_MS, self._arm_wake_cb)
+
+    def _arm_wake_cb(self) -> bool:
+        self.arm_timer_id = 0
+        if not self.deep_sleep_locked:
+            return GLib.SOURCE_REMOVE
+        self.drain_input_devices()
+        self.motion_accum = 0
+        self.wake_armed = True
+        mode = self.get_power_save_mode()
+        if mode != DEEP_SLEEP_MODE:
+            self.set_power_save_mode(DEEP_SLEEP_MODE)
+        log(
+            f"[display-sleep] Locked displays in deep sleep (PowerSaveMode={DEEP_SLEEP_MODE}); "
+            f"physical mouse/keyboard wake armed ({len(self.watched_devices)} device(s))."
+        )
+        return GLib.SOURCE_REMOVE
+
+    def wake_displays(self, reason: str) -> None:
+        self.deep_sleep_locked = False
+        self.wake_armed = False
+        self.motion_accum = 0
+        self._clear_all_timers()
+        write_wake_stamp()
+
+        log(f"[display-wake] Waking displays due to {reason}.")
+        self.set_power_save_mode(0)
+        self.deactivate_screensaver_async()
+        self.wake_verify_timer_id = GLib.timeout_add(WAKE_VERIFY_DELAY_MS, self._verify_awake_cb)
+
+    def _verify_awake_cb(self) -> bool:
+        self.wake_verify_timer_id = 0
+        if self.deep_sleep_locked:
+            return GLib.SOURCE_REMOVE
+        mode = self.get_power_save_mode()
+        if mode is not None and mode != 0:
+            self.set_power_save_mode(0)
+        return GLib.SOURCE_REMOVE
+
+    def _on_display_props_changed(self, _conn, _sender, _path, _iface, _sig, params) -> None:
+        iface_name, changed, _invalid = params.unpack()
+        if iface_name != DISPLAY_BUS or "PowerSaveMode" not in changed:
+            return
+        mode = int(changed["PowerSaveMode"])
+
+        if mode != 0:
+            if not self.deep_sleep_locked:
+                self.enter_deep_sleep_lock(mode, immediate_arm=False)
+            elif mode != DEEP_SLEEP_MODE:
+                # Keep displays in deep hardware DPMS Off rather than shallow standby.
+                self.set_power_save_mode(DEEP_SLEEP_MODE)
+            return
+
+        # PowerSaveMode became 0 while deep_sleep_locked is True:
+        if not self.deep_sleep_locked:
+            return
+
+        self._clear_timer("recheck_timer_id")
+        self.recheck_timer_id = GLib.timeout_add(
+            SPURIOUS_WAKE_RECHECK_MS,
+            self._check_spurious_wake_cb,
+        )
+
+    def _check_spurious_wake_cb(self) -> bool:
+        self.recheck_timer_id = 0
+        if not self.deep_sleep_locked:
+            return GLib.SOURCE_REMOVE
+
+        if has_recent_external_physical_wake(self.sleep_started_us):
+            log("[display-wake] Physical wake confirmed via extension wake stamp; unlocking.")
+            self.deep_sleep_locked = False
+            self.wake_armed = False
+            self._clear_all_timers()
+            return GLib.SOURCE_REMOVE
+
+        log(
+            "[display-sleep] Blocked spurious non-physical wake "
+            "(no physical mouse/keyboard input); re-asserting PowerSaveMode=3."
+        )
+        self.set_power_save_mode(DEEP_SLEEP_MODE)
+        self._clear_timer("enforce_timer_id")
+        self.enforce_timer_id = GLib.timeout_add(
+            SLEEP_ENFORCE_VERIFY_MS,
+            self._verify_still_asleep_cb,
+        )
+        return GLib.SOURCE_REMOVE
+
+    def _verify_still_asleep_cb(self) -> bool:
+        self.enforce_timer_id = 0
+        if not self.deep_sleep_locked:
+            return GLib.SOURCE_REMOVE
+        if has_recent_external_physical_wake(self.sleep_started_us):
+            self.deep_sleep_locked = False
+            self.wake_armed = False
+            return GLib.SOURCE_REMOVE
+        mode = self.get_power_save_mode()
+        if mode != DEEP_SLEEP_MODE:
+            self.set_power_save_mode(DEEP_SLEEP_MODE)
+        return GLib.SOURCE_REMOVE
+
+    def _is_media_inhibited(self) -> bool:
+        if not INHIBIT_PROCS:
+            return False
+        res = subprocess.run(
+            ["pgrep", "-fi", INHIBIT_PROCS],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            return False
+        my_pid = os.getpid()
+        for line in res.stdout.splitlines():
+            try:
+                if int(line.strip()) != my_pid:
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    def _periodic_tick(self) -> bool:
+        mode = self.get_power_save_mode()
+        if mode is None:
+            return GLib.SOURCE_CONTINUE
+
+        if self.deep_sleep_locked:
+            if mode != DEEP_SLEEP_MODE and self.recheck_timer_id == 0:
+                if has_recent_external_physical_wake(self.sleep_started_us):
+                    self.deep_sleep_locked = False
+                    self.wake_armed = False
+                else:
+                    self.set_power_save_mode(DEEP_SLEEP_MODE)
+            return GLib.SOURCE_CONTINUE
+
+        if mode != 0:
+            self.enter_deep_sleep_lock(mode, immediate_arm=False)
+            return GLib.SOURCE_CONTINUE
+
+        # Automatic idle blanking after --idle-minutes of physical inactivity
+        if BLANK_US > 0 and self.watched_devices:
+            idle_us = GLib.get_monotonic_time() - self.last_physical_input_us
+            if idle_us >= BLANK_US and not self._is_media_inhibited():
+                log(
+                    f"[display-sleep] Physical idle timeout reached "
+                    f"({idle_us // 1_000_000}s); entering deep sleep (PowerSaveMode=3)."
+                )
+                self.enter_deep_sleep_lock(0, immediate_arm=False)
+
+        return GLib.SOURCE_CONTINUE
+
+    def run(self) -> None:
+        self.sync_input_devices()
+
+        dev_dir = Gio.File.new_for_path("/dev/input")
+        self.dir_monitor = dev_dir.monitor_directory(Gio.FileMonitorFlags.NONE, None)
+        self.dir_monitor.connect("changed", self._on_dev_dir_changed)
+
+        self.bus.signal_subscribe(
+            DISPLAY_BUS,
+            PROPS_IFACE,
+            "PropertiesChanged",
+            DISPLAY_PATH,
+            DISPLAY_BUS,
+            Gio.DBusSignalFlags.NONE,
+            self._on_display_props_changed,
+        )
+
+        initial_mode = self.get_power_save_mode()
+        if initial_mode is not None and initial_mode != 0:
+            self.enter_deep_sleep_lock(initial_mode, immediate_arm=True)
+        else:
+            log(
+                f"[display-wake] Watching {len(self.watched_devices)} physical "
+                f"mouse/keyboard device(s) for deep sleep protection."
+            )
+
+        GLib.timeout_add(int(ACTIVE_POLL_SEC * 1000), self._periodic_tick)
+        unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._on_quit_signal)
+        unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self._on_quit_signal)
+        self.loop.run()
+
+    def _on_quit_signal(self) -> bool:
+        self._clear_all_timers()
+        for ev_name in list(self.watched_devices.keys()):
+            self._close_device(ev_name)
+        self.loop.quit()
+        return GLib.SOURCE_REMOVE
+
+
+if __name__ == "__main__":
+    DeepSleepGuardian().run()
+PY
