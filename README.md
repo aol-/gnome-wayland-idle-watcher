@@ -2,10 +2,11 @@
 
 Event-driven deep DPMS sleep & physical-only wake guardian for GNOME 46–51+ on Wayland (`org.gnome.Mutter.DisplayConfig` + Linux `evdev` `/dev/input/event*`).
 
-## Features (`v1.3.0`)
+## Features (`v1.3.1`)
 
 - **Physical-Only Wake (`evdev`):** Monitors physical USB/Bluetooth/PS2/I2C keyboards and mice directly via `/dev/input/event*` (`GLib.unix_fd_add` + `inotify` hotplug tracking) with `<10ms` wake latency and `0%` idle CPU polling — ignoring Mutter `Meta.IdleMonitor` false resets from wireless mouse power-save disconnects (`DEVICE_REMOVED`), DisplayPort/HDMI ALSA audio jack switches, virtual devices (`ydotoold`, XTEST, RemoteDesktop), `UPower` property updates, and 1–5 count optical sensor micro-jitter.
 - **Deep DPMS Sleep Lock (`PowerSaveMode = 3`):** Upgrades external display sleep (such as Quick Settings `display-sleep@yuup.com`) to deep hardware DPMS `Off` (`3`) and blocks spurious non-physical `PowerSaveMode = 0` wakes by immediately re-asserting `PowerSaveMode = 3` until physical mouse or keyboard input occurs.
+- **Wake-Stamp `evdev` Corroboration:** Tags physical wake stamps and requires kernel `evdev` hardware input corroboration for untagged legacy wake stamps whenever physical `/dev/input/event*` watchers are active, blocking GNOME `ScreenShield` extension-disable spurious wakes even inside live Wayland sessions.
 - **Idle DPMS Sleep & Media Inhibitor:** Sleeps monitors after `--idle-minutes` (default `15`) of physical inactivity while skipping auto-blanking (never manual sleep) when matching `--inhibit-procs` media players are running.
 
 ## Install

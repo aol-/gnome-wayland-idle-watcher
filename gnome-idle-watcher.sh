@@ -131,20 +131,37 @@ def write_wake_stamp() -> None:
         path = get_wake_stamp_path()
         tmp = f"{path}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            f.write(f"{now_us}\n")
+            f.write(f"{now_us} physical\n")
         os.replace(tmp, path)
     except OSError as exc:
         log(f"[display-wake] Warning: failed to write wake stamp: {exc}")
 
 
-def has_recent_external_physical_wake(since_us: int) -> bool:
+def has_recent_external_physical_wake(
+    since_us: int,
+    has_evdev_watchers: bool = False,
+    last_evdev_activity_us: int = 0,
+) -> bool:
     try:
         with open(get_wake_stamp_path(), "r", encoding="utf-8") as f:
-            stamp_us = int(f.read().strip())
+            parts = f.read().strip().split()
+        if not parts:
+            return False
+        stamp_us = int(parts[0])
+        is_tagged_physical = len(parts) >= 2 and parts[1] == "physical"
     except (OSError, ValueError):
         return False
     now_us = GLib.get_monotonic_time()
-    return stamp_us >= since_us and (now_us - stamp_us) <= PHYSICAL_WAKE_GRACE_US
+    if not (stamp_us >= since_us and (now_us - stamp_us) <= PHYSICAL_WAKE_GRACE_US):
+        return False
+    if is_tagged_physical:
+        return True
+    if has_evdev_watchers:
+        return (
+            last_evdev_activity_us >= since_us
+            and (now_us - last_evdev_activity_us) <= PHYSICAL_WAKE_GRACE_US
+        )
+    return True
 
 
 def read_sysfs(path: str) -> str:
@@ -221,6 +238,7 @@ class DeepSleepGuardian:
         self.wake_armed = False
         self.sleep_started_us = 0
         self.last_physical_input_us = GLib.get_monotonic_time()
+        self.last_evdev_activity_us = 0
 
         self.motion_accum = 0
         self.last_motion_us = 0
@@ -392,17 +410,20 @@ class DeepSleepGuardian:
             _sec, _usec, ev_type, code, value = EVENT_STRUCT.unpack_from(data, offset)
             if ev_type == EV_KEY and value == 1:
                 if (1 <= code <= 248) or (0x110 <= code <= 0x117) or code == BTN_TOUCH:
+                    self.last_evdev_activity_us = now_us
                     self.last_physical_input_us = now_us
                     if self.deep_sleep_locked and self.wake_armed:
                         self.wake_displays(f"physical key/button press on {dev_label}")
                         return GLib.SOURCE_CONTINUE
             elif ev_type == EV_REL and value != 0:
                 if code in SCROLL_CODES:
+                    self.last_evdev_activity_us = now_us
                     self.last_physical_input_us = now_us
                     if self.deep_sleep_locked and self.wake_armed:
                         self.wake_displays(f"physical scroll on {dev_label}")
                         return GLib.SOURCE_CONTINUE
                 elif code in (REL_X, REL_Y):
+                    self.last_evdev_activity_us = now_us
                     if (now_us - self.last_motion_us) > MOTION_WINDOW_US:
                         self.motion_accum = 0
                     self.last_motion_us = now_us
@@ -507,7 +528,11 @@ class DeepSleepGuardian:
         if not self.deep_sleep_locked:
             return GLib.SOURCE_REMOVE
 
-        if has_recent_external_physical_wake(self.sleep_started_us):
+        if has_recent_external_physical_wake(
+            self.sleep_started_us,
+            bool(self.watched_devices),
+            self.last_evdev_activity_us,
+        ):
             log("[display-wake] Physical wake confirmed via extension wake stamp; unlocking.")
             self.deep_sleep_locked = False
             self.wake_armed = False
@@ -530,7 +555,11 @@ class DeepSleepGuardian:
         self.enforce_timer_id = 0
         if not self.deep_sleep_locked:
             return GLib.SOURCE_REMOVE
-        if has_recent_external_physical_wake(self.sleep_started_us):
+        if has_recent_external_physical_wake(
+            self.sleep_started_us,
+            bool(self.watched_devices),
+            self.last_evdev_activity_us,
+        ):
             self.deep_sleep_locked = False
             self.wake_armed = False
             return GLib.SOURCE_REMOVE
@@ -566,7 +595,11 @@ class DeepSleepGuardian:
 
         if self.deep_sleep_locked:
             if mode != DEEP_SLEEP_MODE and self.recheck_timer_id == 0:
-                if has_recent_external_physical_wake(self.sleep_started_us):
+                if has_recent_external_physical_wake(
+                    self.sleep_started_us,
+                    bool(self.watched_devices),
+                    self.last_evdev_activity_us,
+                ):
                     self.deep_sleep_locked = False
                     self.wake_armed = False
                 else:
