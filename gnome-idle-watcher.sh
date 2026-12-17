@@ -76,6 +76,8 @@ SPURIOUS_WAKE_RECHECK_MS = 120
 SLEEP_ENFORCE_VERIFY_MS = 420
 WAKE_VERIFY_DELAY_MS = 280
 PHYSICAL_WAKE_GRACE_US = 2_500_000
+WAKE_CONTEST_WINDOW_US = 600_000
+DISPLAY_SLEEP_EXT_UUID = "display-sleep@yuup.com"
 
 # Cumulative raw mouse counts within MOTION_WINDOW_US required to wake
 # (filters 1-5 count high-DPI optical sensor micro-jitter from desk vibration).
@@ -239,6 +241,8 @@ class DeepSleepGuardian:
         self.sleep_started_us = 0
         self.last_physical_input_us = GLib.get_monotonic_time()
         self.last_evdev_activity_us = 0
+        self.last_physical_wake_us = 0
+        self.last_ext_reset_us = 0
 
         self.motion_accum = 0
         self.last_motion_us = 0
@@ -303,6 +307,28 @@ class DeepSleepGuardian:
             )
         except Exception:
             pass
+
+    def reset_stale_display_sleep_ext(self) -> None:
+        now_us = GLib.get_monotonic_time()
+        if (now_us - self.last_ext_reset_us) < 1_000_000:
+            return
+        self.last_ext_reset_us = now_us
+        for method in ("DisableExtension", "EnableExtension"):
+            try:
+                self.bus.call_sync(
+                    "org.gnome.Shell.Extensions",
+                    "/org/gnome/Shell/Extensions",
+                    "org.gnome.Shell.Extensions",
+                    method,
+                    GLib.Variant("(s)", (DISPLAY_SLEEP_EXT_UUID,)),
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    1500,
+                    None,
+                )
+            except Exception:
+                return
+        log(f"[display-wake] Cleared contested sleep lock on {DISPLAY_SLEEP_EXT_UUID}.")
 
     def _clear_timer(self, attr: str) -> None:
         tid = getattr(self, attr, 0)
@@ -483,6 +509,7 @@ class DeepSleepGuardian:
         self.wake_armed = False
         self.motion_accum = 0
         self._clear_all_timers()
+        self.last_physical_wake_us = GLib.get_monotonic_time()
         write_wake_stamp()
 
         log(f"[display-wake] Waking displays due to {reason}.")
@@ -496,6 +523,8 @@ class DeepSleepGuardian:
             return GLib.SOURCE_REMOVE
         mode = self.get_power_save_mode()
         if mode is not None and mode != 0:
+            self.reset_stale_display_sleep_ext()
+            write_wake_stamp()
             self.set_power_save_mode(0)
         return GLib.SOURCE_REMOVE
 
@@ -507,6 +536,14 @@ class DeepSleepGuardian:
 
         if mode != 0:
             if not self.deep_sleep_locked:
+                if (
+                    self.last_physical_wake_us
+                    and (GLib.get_monotonic_time() - self.last_physical_wake_us) <= WAKE_CONTEST_WINDOW_US
+                ):
+                    self.reset_stale_display_sleep_ext()
+                    write_wake_stamp()
+                    self.set_power_save_mode(0)
+                    return
                 self.enter_deep_sleep_lock(mode, immediate_arm=False)
             elif mode != DEEP_SLEEP_MODE:
                 # Keep displays in deep hardware DPMS Off rather than shallow standby.
@@ -607,6 +644,14 @@ class DeepSleepGuardian:
             return GLib.SOURCE_CONTINUE
 
         if mode != 0:
+            if (
+                self.last_physical_wake_us
+                and (GLib.get_monotonic_time() - self.last_physical_wake_us) <= WAKE_CONTEST_WINDOW_US
+            ):
+                self.reset_stale_display_sleep_ext()
+                write_wake_stamp()
+                self.set_power_save_mode(0)
+                return GLib.SOURCE_CONTINUE
             self.enter_deep_sleep_lock(mode, immediate_arm=False)
             return GLib.SOURCE_CONTINUE
 
