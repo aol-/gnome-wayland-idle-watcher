@@ -4,7 +4,7 @@ After=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/gnome-idle-watcher.sh --idle-minutes 15
+ExecStart=%h/.local/bin/gnome-idle-watcher.sh --idle-minutes 5 --inhibit-mode active
 Restart=on-failure
 RestartSec=5
 

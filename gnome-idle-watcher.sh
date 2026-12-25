@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-IDLE_MINUTES="${IDLE_MINUTES:-15}"
+IDLE_MINUTES="${IDLE_MINUTES:-5}"
 INHIBIT_PROCS="${INHIBIT_PROCS:-plex|mpv|vlc}"
+INHIBIT_MODE="${INHIBIT_MODE:-active}"
 ACTIVE_POLL="${ACTIVE_POLL:-2}"
 BLANK_POLL="${BLANK_POLL:-0.5}"
 
@@ -10,16 +11,25 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --idle-minutes) IDLE_MINUTES="$2"; shift 2 ;;
         --inhibit-procs) INHIBIT_PROCS="$2"; shift 2 ;;
+        --inhibit-mode) INHIBIT_MODE="$2"; shift 2 ;;
         --poll-active) ACTIVE_POLL="$2"; shift 2 ;;
         --poll-blanked) BLANK_POLL="$2"; shift 2 ;;
         -h|--help)
             cat <<EOF
-Usage: $(basename "$0") [--idle-minutes 15] [--inhibit-procs "plex|mpv|vlc"]
+Usage: $(basename "$0") [--idle-minutes 5] [--inhibit-procs "plex|mpv|vlc"] [--inhibit-mode active|process|none]
 
 Event-driven GNOME Wayland deep DPMS sleep & physical-wake guardian.
 - Puts monitors into deep hardware DPMS sleep (PowerSaveMode=3 / Off) after
-  physical mouse/keyboard inactivity (while respecting --inhibit-procs for
-  automatic idle blanking).
+  physical mouse/keyboard inactivity (default: 5 minutes).
+- Media inhibition modes (--inhibit-mode):
+  * active (default): Only defer idle sleep while media is actively playing —
+    either via MPRIS (PlaybackStatus=Playing for browsers/players) or an active,
+    uncorked, unmuted PipeWire/PulseAudio output stream owned by a process whose
+    comm/executable matches --inhibit-procs (never full command-line args).
+    Resumes a full --idle-minutes countdown once playback stops.
+  * process: Defer idle sleep whenever a process whose comm/executable matches
+    --inhibit-procs is running.
+  * none: Always sleep displays on physical inactivity regardless of media apps.
 - Upgrades external display sleep (such as Quick Settings "Sleep Displays")
   to deep sleep (PowerSaveMode=3) and locks monitors asleep against spurious
   non-physical wakes (wireless mouse sleep disconnects, DisplayPort HPD/ALSA
@@ -39,13 +49,16 @@ done
 
 export GIW_IDLE_MINUTES="$IDLE_MINUTES"
 export GIW_INHIBIT_PROCS="$INHIBIT_PROCS"
+export GIW_INHIBIT_MODE="$INHIBIT_MODE"
 export GIW_ACTIVE_POLL="$ACTIVE_POLL"
 
 exec /usr/bin/python3 - <<'PY'
 import errno
 import glob
+import json
 import os
 import re
+import shutil
 import signal
 import struct
 import subprocess
@@ -64,11 +77,17 @@ except (ValueError, ImportError):
     unix_fd_add_full = GLib.unix_fd_add_full
     unix_signal_add = GLib.unix_signal_add
 
-IDLE_MINUTES = float(os.environ.get("GIW_IDLE_MINUTES", "15"))
+IDLE_MINUTES = float(os.environ.get("GIW_IDLE_MINUTES", "5"))
 INHIBIT_PROCS = os.environ.get("GIW_INHIBIT_PROCS", "plex|mpv|vlc")
+INHIBIT_MODE = os.environ.get("GIW_INHIBIT_MODE", "active").strip().lower()
+if INHIBIT_MODE not in ("active", "process", "none"):
+    sys.stderr.write(f"Unknown --inhibit-mode '{INHIBIT_MODE}'; expected active, process, or none.\n")
+    sys.exit(1)
+INHIBIT_PROCS_RE = re.compile(INHIBIT_PROCS, re.IGNORECASE) if INHIBIT_PROCS else None
 ACTIVE_POLL_SEC = max(1.0, float(os.environ.get("GIW_ACTIVE_POLL", "2")))
 
 BLANK_US = int(IDLE_MINUTES * 60 * 1_000_000)
+MEDIA_CHECK_INTERVAL_US = 5_000_000
 DEEP_SLEEP_MODE = 3
 
 WAKE_ARM_DELAY_MS = 350
@@ -125,6 +144,23 @@ def log(msg: str) -> None:
 def get_wake_stamp_path() -> str:
     runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     return os.path.join(runtime_dir, "yuup-display-physical-wake")
+
+
+def get_idle_sleep_stamp_path() -> str:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return os.path.join(runtime_dir, "yuup-display-idle-sleep")
+
+
+def write_idle_sleep_stamp() -> None:
+    try:
+        now_us = GLib.get_monotonic_time()
+        path = get_idle_sleep_stamp_path()
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(f"{now_us} idle\n")
+        os.replace(tmp, path)
+    except OSError as exc:
+        log(f"[display-sleep] Warning: failed to write idle sleep stamp: {exc}")
 
 
 def write_wake_stamp() -> None:
@@ -240,6 +276,9 @@ class DeepSleepGuardian:
         self.wake_armed = False
         self.sleep_started_us = 0
         self.last_physical_input_us = GLib.get_monotonic_time()
+        self.last_media_active_us = 0
+        self.last_media_check_us = 0
+        self._last_inhibit_reason = ""
         self.last_evdev_activity_us = 0
         self.last_physical_wake_us = 0
         self.last_ext_reset_us = 0
@@ -471,6 +510,9 @@ class DeepSleepGuardian:
 
         self.deep_sleep_locked = True
         self.sleep_started_us = GLib.get_monotonic_time()
+        self.last_media_active_us = 0
+        self.last_media_check_us = 0
+        self._last_inhibit_reason = ""
         self.motion_accum = 0
         self.last_motion_us = 0
 
@@ -509,7 +551,11 @@ class DeepSleepGuardian:
         self.wake_armed = False
         self.motion_accum = 0
         self._clear_all_timers()
-        self.last_physical_wake_us = GLib.get_monotonic_time()
+        now_us = GLib.get_monotonic_time()
+        self.last_physical_wake_us = now_us
+        self.last_physical_input_us = now_us
+        self.last_media_active_us = 0
+        self._last_inhibit_reason = ""
         write_wake_stamp()
 
         log(f"[display-wake] Waking displays due to {reason}.")
@@ -573,6 +619,9 @@ class DeepSleepGuardian:
             log("[display-wake] Physical wake confirmed via extension wake stamp; unlocking.")
             self.deep_sleep_locked = False
             self.wake_armed = False
+            self.last_physical_input_us = GLib.get_monotonic_time()
+            self.last_media_active_us = 0
+            self._last_inhibit_reason = ""
             self._clear_all_timers()
             return GLib.SOURCE_REMOVE
 
@@ -599,31 +648,238 @@ class DeepSleepGuardian:
         ):
             self.deep_sleep_locked = False
             self.wake_armed = False
+            self.last_physical_input_us = GLib.get_monotonic_time()
+            self.last_media_active_us = 0
+            self._last_inhibit_reason = ""
             return GLib.SOURCE_REMOVE
         mode = self.get_power_save_mode()
         if mode != DEEP_SLEEP_MODE:
             self.set_power_save_mode(DEEP_SLEEP_MODE)
         return GLib.SOURCE_REMOVE
 
-    def _is_media_inhibited(self) -> bool:
-        if not INHIBIT_PROCS:
-            return False
-        res = subprocess.run(
-            ["pgrep", "-fi", INHIBIT_PROCS],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if res.returncode != 0:
-            return False
+    @staticmethod
+    def _find_matching_proc_pids() -> dict[int, str]:
+        """Match running processes by /proc/<pid>/comm and executable basename only.
+
+        Avoids full-cmdline matching (like `pgrep -f`) so unrelated daemons that
+        mention player names inside CLI flags cannot cause permanent false positives.
+        """
+        if INHIBIT_PROCS_RE is None:
+            return {}
         my_pid = os.getpid()
-        for line in res.stdout.splitlines():
-            try:
-                if int(line.strip()) != my_pid:
-                    return True
-            except ValueError:
+        parent_pid = os.getppid()
+        matched: dict[int, str] = {}
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return {}
+
+        for entry in entries:
+            if not entry.isdigit():
                 continue
+            pid = int(entry)
+            if pid == my_pid or pid == parent_pid:
+                continue
+            comm = read_sysfs(f"/proc/{pid}/comm")
+            exe_base = ""
+            try:
+                exe_path = os.readlink(f"/proc/{pid}/exe")
+                if exe_path.endswith(" (deleted)"):
+                    exe_path = exe_path[: -len(" (deleted)")]
+                exe_base = os.path.basename(exe_path)
+            except OSError:
+                pass
+            if (comm and INHIBIT_PROCS_RE.search(comm)) or (
+                exe_base and INHIBIT_PROCS_RE.search(exe_base)
+            ):
+                matched[pid] = exe_base or comm
+        return matched
+
+    @staticmethod
+    def _pid_matches_set(pid: int, target_pids: set[int]) -> bool:
+        """Check whether pid or any of its live ancestors belongs to target_pids."""
+        cur = pid
+        seen: set[int] = set()
+        for _ in range(12):
+            if cur <= 1 or cur in seen:
+                return False
+            if cur in target_pids:
+                return True
+            seen.add(cur)
+            ppid = 0
+            try:
+                with open(f"/proc/{cur}/status", "r", encoding="utf-8") as f:
+                    for line in f:
+                        if line.startswith("PPid:"):
+                            ppid = int(line.split(":", 1)[1].strip())
+                            break
+            except (OSError, ValueError):
+                return False
+            cur = ppid
         return False
+
+    def _get_mpris_playing(self) -> str:
+        """Return the bus name of an active MPRIS player (PlaybackStatus == Playing), or ''."""
+        try:
+            res = self.bus.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "ListNames",
+                None,
+                GLib.VariantType.new("(as)"),
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            names = res.unpack()[0]
+        except Exception:
+            return ""
+
+        for name in names:
+            if not name.startswith("org.mpris.MediaPlayer2."):
+                continue
+            try:
+                prop = self.bus.call_sync(
+                    name,
+                    "/org/mpris/MediaPlayer2",
+                    PROPS_IFACE,
+                    "Get",
+                    GLib.Variant("(ss)", ("org.mpris.MediaPlayer2.Player", "PlaybackStatus")),
+                    GLib.VariantType.new("(v)"),
+                    Gio.DBusCallFlags.NONE,
+                    500,
+                    None,
+                )
+                status = prop.unpack()[0]
+                if isinstance(status, str) and status == "Playing":
+                    return f"MPRIS {name.removeprefix('org.mpris.MediaPlayer2.')}"
+            except Exception:
+                continue
+        return ""
+
+    def _get_active_audio_stream_for_procs(self, matched_pids: dict[int, str]) -> str:
+        """Check PipeWire (with pactl fallback) for an active, uncorked, unmuted
+        audio output stream owned by a process matching --inhibit-procs."""
+        if not matched_pids or INHIBIT_PROCS_RE is None:
+            return ""
+        pid_set = set(matched_pids.keys())
+
+        if shutil.which("pw-dump"):
+            try:
+                res = subprocess.run(
+                    ["pw-dump"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.5,
+                    check=False,
+                )
+                if res.returncode == 0 and res.stdout:
+                    objs = json.loads(res.stdout)
+                    for obj in objs:
+                        if obj.get("type") != "PipeWire:Interface:Node":
+                            continue
+                        info = obj.get("info") or {}
+                        if info.get("state") != "running":
+                            continue
+                        props = info.get("props") or {}
+                        if props.get("media.class") != "Stream/Output/Audio":
+                            continue
+                        corked = props.get("pulse.corked")
+                        if corked is True or str(corked).lower() == "true":
+                            continue
+                        muted = False
+                        for p in (info.get("params") or {}).get("Props") or []:
+                            if isinstance(p, dict) and (p.get("mute") is True or p.get("softMute") is True):
+                                muted = True
+                                break
+                        if muted:
+                            continue
+
+                        stream_pid_raw = props.get("application.process.id")
+                        stream_pid = 0
+                        try:
+                            if stream_pid_raw is not None:
+                                stream_pid = int(stream_pid_raw)
+                        except (TypeError, ValueError):
+                            stream_pid = 0
+
+                        app_name = str(props.get("application.name") or "")
+                        app_bin = str(props.get("application.process.binary") or "")
+                        node_name = str(props.get("node.name") or "")
+
+                        if (
+                            (stream_pid and self._pid_matches_set(stream_pid, pid_set))
+                            or (app_bin and INHIBIT_PROCS_RE.search(app_bin))
+                            or (app_name and INHIBIT_PROCS_RE.search(app_name))
+                            or (node_name and INHIBIT_PROCS_RE.search(node_name))
+                        ):
+                            label = app_name or app_bin or node_name or matched_pids.get(stream_pid, "media")
+                            return f"PipeWire audio stream ({label})"
+                    return ""
+            except Exception:
+                pass
+
+        if shutil.which("pactl"):
+            try:
+                res = subprocess.run(
+                    ["pactl", "list", "sink-inputs"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.5,
+                    check=False,
+                )
+                if res.returncode == 0 and res.stdout:
+                    blocks = re.split(r"(?m)^Sink Input #\d+\s*$", res.stdout)
+                    for block in blocks[1:]:
+                        if re.search(r"^\s*Corked:\s*yes\b", block, re.MULTILINE | re.IGNORECASE):
+                            continue
+                        if re.search(r"^\s*Mute:\s*yes\b", block, re.MULTILINE | re.IGNORECASE):
+                            continue
+                        pid_m = re.search(r'application\.process\.id\s*=\s*"(\d+)"', block)
+                        stream_pid = int(pid_m.group(1)) if pid_m else 0
+                        app_m = re.search(r'application\.name\s*=\s*"([^"]*)"', block)
+                        bin_m = re.search(r'application\.process\.binary\s*=\s*"([^"]*)"', block)
+                        app_name = app_m.group(1) if app_m else ""
+                        app_bin = bin_m.group(1) if bin_m else ""
+                        if (
+                            (stream_pid and self._pid_matches_set(stream_pid, pid_set))
+                            or (app_bin and INHIBIT_PROCS_RE.search(app_bin))
+                            or (app_name and INHIBIT_PROCS_RE.search(app_name))
+                        ):
+                            label = app_name or app_bin or matched_pids.get(stream_pid, "media")
+                            return f"PulseAudio stream ({label})"
+            except Exception:
+                pass
+
+        return ""
+
+    def _get_media_inhibition(self) -> tuple[bool, str]:
+        if INHIBIT_MODE == "none":
+            return False, ""
+
+        if INHIBIT_MODE == "process":
+            matched = self._find_matching_proc_pids()
+            if matched:
+                first_name = next(iter(matched.values()))
+                return True, f"process ({first_name})"
+            return False, ""
+
+        # INHIBIT_MODE == "active":
+        # 1. Check MPRIS PlaybackStatus == "Playing" (browsers, VLC, Spotify, etc.)
+        mpris_reason = self._get_mpris_playing()
+        if mpris_reason:
+            return True, mpris_reason
+
+        # 2. Check active PipeWire/PulseAudio output streams for --inhibit-procs players
+        #    (covers players without MPRIS such as Plex Desktop and stock mpv).
+        matched = self._find_matching_proc_pids()
+        if matched:
+            stream_reason = self._get_active_audio_stream_for_procs(matched)
+            if stream_reason:
+                return True, stream_reason
+
+        return False, ""
 
     def _periodic_tick(self) -> bool:
         mode = self.get_power_save_mode()
@@ -639,6 +895,9 @@ class DeepSleepGuardian:
                 ):
                     self.deep_sleep_locked = False
                     self.wake_armed = False
+                    self.last_physical_input_us = GLib.get_monotonic_time()
+                    self.last_media_active_us = 0
+                    self._last_inhibit_reason = ""
                 else:
                     self.set_power_save_mode(DEEP_SLEEP_MODE)
             return GLib.SOURCE_CONTINUE
@@ -657,13 +916,47 @@ class DeepSleepGuardian:
 
         # Automatic idle blanking after --idle-minutes of physical inactivity
         if BLANK_US > 0 and self.watched_devices:
-            idle_us = GLib.get_monotonic_time() - self.last_physical_input_us
-            if idle_us >= BLANK_US and not self._is_media_inhibited():
-                log(
-                    f"[display-sleep] Physical idle timeout reached "
-                    f"({idle_us // 1_000_000}s); entering deep sleep (PowerSaveMode=3)."
+            now_us = GLib.get_monotonic_time()
+            phys_idle_us = now_us - self.last_physical_input_us
+            if phys_idle_us >= BLANK_US:
+                checked_now = False
+                if (now_us - self.last_media_check_us) >= MEDIA_CHECK_INTERVAL_US:
+                    self.last_media_check_us = now_us
+                    checked_now = True
+                    inhibited, reason = self._get_media_inhibition()
+                    if inhibited:
+                        self.last_media_active_us = now_us
+                        if reason != self._last_inhibit_reason:
+                            log(f"[display-sleep] Idle sleep deferred by active media ({reason}).")
+                            self._last_inhibit_reason = reason
+                    elif self._last_inhibit_reason:
+                        log(
+                            "[display-sleep] Active media playback ended; "
+                            f"resuming {IDLE_MINUTES:g}-minute idle countdown."
+                        )
+                        self._last_inhibit_reason = ""
+
+                effective_idle_us = now_us - max(
+                    self.last_physical_input_us,
+                    self.last_media_active_us,
                 )
-                self.enter_deep_sleep_lock(0, immediate_arm=False)
+                if effective_idle_us >= BLANK_US and not self._last_inhibit_reason:
+                    if not checked_now:
+                        self.last_media_check_us = now_us
+                        inhibited, reason = self._get_media_inhibition()
+                        if inhibited:
+                            self.last_media_active_us = now_us
+                            self._last_inhibit_reason = reason
+                            log(f"[display-sleep] Idle sleep deferred by active media ({reason}).")
+                            return GLib.SOURCE_CONTINUE
+                    log(
+                        f"[display-sleep] Physical idle timeout reached "
+                        f"({effective_idle_us // 1_000_000}s); entering deep sleep (PowerSaveMode=3)."
+                    )
+                    write_idle_sleep_stamp()
+                    self.enter_deep_sleep_lock(0, immediate_arm=False)
+            else:
+                self._last_inhibit_reason = ""
 
         return GLib.SOURCE_CONTINUE
 
@@ -690,7 +983,8 @@ class DeepSleepGuardian:
         else:
             log(
                 f"[display-wake] Watching {len(self.watched_devices)} physical "
-                f"mouse/keyboard device(s) for deep sleep protection."
+                f"mouse/keyboard device(s) for deep sleep protection "
+                f"(idle={IDLE_MINUTES:g}m, inhibit={INHIBIT_MODE})."
             )
 
         GLib.timeout_add(int(ACTIVE_POLL_SEC * 1000), self._periodic_tick)
